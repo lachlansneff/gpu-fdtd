@@ -1,6 +1,6 @@
 """Geometry, material averaging, sources and results"""
 import numpy as np, torch
-from .engine import Resident, Plain, DoesNotFit, dev
+from .engine import Resident, Plain, DoesNotFit, dev, snapshots
 from .ringdown import port_spectrum, field_weights
 C0=299792458.; M0=4e-7*np.pi; E0=1/(M0*C0*C0); ETA=M0*C0
 KAPPA=(.05,.25)     # length correction for graded cells, inside and outside the span of the features: a cell in a region where sizes grow with slope s counts as (1+kappa*s^2) long. See docs/accuracy.md
@@ -120,7 +120,7 @@ class Sim:
     def spectrum(s,f):
         """E [V/m] and H [A/m] on their own edges, for 1 W accepted at the port at each frequency. Shape (frequencies, 3, x, y, z). Also returns Z"""
         if s.ks[0]>=s.ch: raise ValueError("run(fields=True) first")
-        f=np.atleast_1d(f); c=field_weights(f,s.dt,s.ks,s.ch,s.G,s.t1); i,step=s.e.field_index(); i=torch.as_tensor(i,device="cuda"); X=s.e.snap; cr=dev(c.real),dev(c.imag); Y=torch.complex(cr[0]@X,cr[1]@X); b,cH=s.weights(); q=tuple(slice(0,n-1) for n in s.N)
+        f=np.atleast_1d(f); c=field_weights(f,s.dt,s.ks,s.ch,s.G,s.t1); i,step=s.e.field_index(); i=torch.as_tensor(i,device="cuda"); X=snapshots(s.e); cr=dev(c.real),dev(c.imag); Y=torch.complex(cr[0]@X,cr[1]@X); b,cH=s.weights(); q=tuple(slice(0,n-1) for n in s.N)
         V,I=s._vi(f); P=.5*(V*I.conj()).real; ph=(1+np.exp(-2j*np.pi*f*s.dt))/2; hp=np.exp(1j*np.pi*f*s.dt); d=[dev(a) for a in s.d]; D=[dev(a[:-1]) for a in s.dd]; E=[];H=[]; sh=lambda v,a:v.view([-1 if r==a else 1 for r in range(3)])
         for m in range(len(f)):
             k=1/np.sqrt(P[m]); E.append(torch.stack([Y[m][i+a*step]*b[a][q]**.5/sh(d[a],a) for a in range(3)])*complex(ph[m]*k)); H.append(torch.stack([Y[m][i+(3+a)*step]*cH[a][q]**.5/sh(D[a],a) for a in range(3)])*complex(hp[m]*ph[m]*k))

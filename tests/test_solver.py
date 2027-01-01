@@ -23,6 +23,13 @@ def test_dipole_against_wire_method():
 def test_painted_shapes():
     a=TM.model("tag",N=5,GL=46.,surf=(6.5,0.),surft=3.,run=False); b=TM.model("tag",N=5,GL=46.,surf=(1.0001,0.),surft=3.,run=False); b.paint(lambda X,Y,Z:(Z<-.37)&(Z>-3.37)&(X<1e9),6.5); assert np.allclose(a.eps,b.eps)
     a=TM.model("tag",N=5,GL=46.,run=False); b=TM.model("tag",N=5,GL=46.,run=False); g=lambda X,Y:(X>2)&(X<20)&(Y>-9)&(Y<-3); a.sheet(g,0.); b.shell(lambda X,Y,Z:(Z<0)&(X<1e9)&(Y<1e9),lambda X,Y,Z:g(X,Y)&(Z<1e9)); assert (a.pec==b.pec).all()
+def test_memory_and_stale_fields():
+    """many grid sizes must not pile up GPU memory, and fields of an overwritten run must be refused"""
+    import torch; gf.release(); a=model("tag").run(T=1.5e-9,fields=True)
+    for k in range(6): model("tag",grid=dict(g=.6+.05*k)).run(T=1.5e-9)
+    assert torch.cuda.memory_reserved()<3e9,torch.cuda.memory_reserved()/1e9
+    try: a.spectrum([2.45e9]); raise AssertionError("stale fields were returned")
+    except RuntimeError: pass
 if __name__=="__main__":
     bad=0
     for n,f in list(globals().items()):

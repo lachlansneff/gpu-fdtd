@@ -43,14 +43,18 @@ def layouts(n,pml,na,cores):
         L=Layout(); L.p=tuple(map(int,p[i])); L.cuts=[O[a][I[i,a]][1] for a in range(3)]; L.q=[int(v) for v in q[i]]; L.nth=int(nth[i]); L.m=tuple(map(int,m[i])); L.words=int(w[i]); L.cost=float(cost[i]); L.na=na; out.append(L)
     return out
 
-_pool={}
-def pooled(name,shape,key):
-    """reuse large buffers between runs; cleared only when the layout changes, since unused words in them stay zero"""
-    o=_pool.get(name)
-    if o is None or o[0]!=(shape,key): _pool.pop(name,None); o=None; _pool[name]=((shape,key),torch.zeros(shape,device="cuda"))
-    return _pool[name][1]
+_pool=dict(buf=None,key=None,use=0)
+def pooled(shape,key):
+    """One snapshot buffer, held only here, reused by every run and grown when needed, so that changing grid sizes don't pile up memory. Cleared only when the layout changes, since unused words in it stay zero.
+    Returns the buffer and a ticket: the contents are valid while the ticket equals _pool["use"]"""
+    n=int(np.prod(shape)); P_=_pool; P_["use"]+=1
+    if P_["buf"] is None or P_["buf"].numel()<n: P_["buf"]=None; torch.cuda.empty_cache(); P_["buf"]=torch.empty(int(n*1.1),device="cuda"); P_["key"]=None
+    b=P_["buf"][:n].view(shape)
+    if P_["key"]!=(shape,key): b.zero_(); P_["key"]=(shape,key)
+    return b,P_["use"]
 def release():
-    _pool.clear(); torch.cuda.empty_cache()
+    """give the GPU memory back"""
+    _pool.update(buf=None,key=None,use=_pool["use"]+1); torch.cuda.empty_cache()
 
 class DoesNotFit(Exception): pass
 def common(p,g,keep):
@@ -71,14 +75,15 @@ class Resident:
             ids,tab,need=s.local(g,layout)
             if need<=na: break
             na=(need+15)//16*16
-        L=s.layout=layout; s.g=g; s.nbk=int(np.prod(L.p)); mx,my,mz=L.m
+        L=s.layout=layout; s.nbk=int(np.prod(L.p)); mx,my,mz=L.m
         s.lib=library("resident.cu",dict(MX=mx,MY=my,LZ=mz,C0=L.q[0],C1=L.q[1],C2=L.q[2],NA=L.na,NTH=L.nth),max(64,min(255,65536//L.nth//8*8)))
         if s.lib.max_threads()<L.nth: raise DoesNotFit("threads")
         s.keep=[]; p=s.p=P(); ptr=common(p,g,s.keep); p.nb=I3(*L.p); p.m=I3(*L.m); p.nthr=L.nth; p.na=L.na; p.shw=L.words; p.snapw=s.lib.snap_words(); p.st=V3(*[ptr(dev(x,torch.int32)) for x in L.cuts])
         p.ida=ptr(ids); p.atab=ptr(tab); p.nt=nt; p.ch=ch; p.ts=ts; p.src=ptr(dev(src)); s.out=torch.zeros(nt,device="cuda"); p.out=s.out.data_ptr(); p.kap=g.kap
         fm=max(mx,my)*max(my,mz); s.mail=torch.zeros(s.nbk*6*fm*4,device="cuda"); p.mail=s.mail.data_ptr(); s.err=torch.zeros(1,dtype=torch.int32,device="cuda"); p.err=s.err.data_ptr()
         s.steps=np.array([q for q in range(ch,nt+1,ch) if q>=ts]) if snap else np.zeros(0,int)
-        s.snap=pooled("snap",(len(s.steps),s.nbk*p.snapw),(L.p,L.m,L.nth,L.na,tuple(L.q),tuple(map(tuple,L.cuts)))) if snap else None; p.snap=s.snap.data_ptr() if snap else None
+        s.shape=(len(s.steps),s.nbk*p.snapw) if snap else None; s.ticket=0; p.snap=None
+        if snap: X,s.ticket=pooled(s.shape,(L.p,L.m,L.nth,L.na,tuple(L.q),tuple(map(tuple,L.cuts)))); p.snap=X.data_ptr()
     @staticmethod
     def local(g,L):
         """material numbers per block: 0 air, 1 no update, 2.. entries of the block's own table"""
@@ -90,13 +95,16 @@ class Resident:
     def run(s):
         torch.cuda.synchronize(); e=s.lib.fdtd_run(ctypes.byref(s.p))
         if e or s.err.item(): raise RuntimeError("the solver stalled or failed")
-        return s.out.cpu().numpy().astype(float)
-    def gram(s): return gram(s.snap)
+        u=s.out.cpu().numpy().astype(float); s.keep=[]; s.mail=None; return u
+    def gram(s): return gram(snapshots(s))
     def field_index(s):
         """position in a snapshot of component 0 for every grid edge (x,y,z cells inside the blocks); components are MX*MY words apart"""
         L=s.layout; mx,my,mz=L.m; o=[np.searchsorted(c,np.arange(c[-1]),side="right")-1 for c in L.cuts]; r=[np.arange(c[-1])-c[b] for c,b in zip(L.cuts,o)]
         b=(o[0][:,None,None]*L.p[1]+o[1][None,:,None])*L.p[2]+o[2][None,None,:]; return b*s.p.snapw+6*mx*my*r[2][None,None,:]+(r[0][:,None]*my+r[1][None,:])[:,:,None], mx*my
 
+def snapshots(e):
+    if e.shape is None or e.ticket!=_pool["use"]: raise RuntimeError("these snapshots were overwritten by a later run: call spectrum() before starting another run")
+    return _pool["buf"][:int(np.prod(e.shape))].view(e.shape)
 def gram(X,c=1<<19):
     G=torch.zeros((X.shape[0],)*2,dtype=torch.float64,device="cuda")
     for i in range(0,X.shape[1],c): Y=X[:,i:i+c]; G+=(Y@Y.T).double()
@@ -106,23 +114,23 @@ class Plain:
     def __init__(s,g,nt,ch,ts,src,snap=True):
         s.lib=library("plain.cu"); s.g=g; s.keep=[]; p=s.p=Q(); ptr=common(p,g,s.keep); p.id=ptr(g.id.to(torch.uint16).contiguous()); p.tab=ptr(g.tab.contiguous()); p.src=ptr(dev(src)); s.out=torch.zeros(nt,device="cuda"); p.out=s.out.data_ptr()
         s.F=torch.zeros([6]+g.N,device="cuda"); p.F=(VP*6)(*[s.F[i].data_ptr() for i in range(6)]); s.PE=torch.zeros([6]+g.N,device="cuda"); s.PH=torch.zeros_like(s.PE); p.PE=s.PE.data_ptr(); p.PH=s.PH.data_ptr()
-        s.nt,s.ch,s.ts,s.want=nt,ch,ts,snap; s.steps=np.array([q for q in range(ch,nt+1,ch) if q>=ts]) if snap else np.zeros(0,int); s.snap=None
+        s.nt,s.ch,s.ts,s.want=nt,ch,ts,snap; s.shape=None; s.N=list(g.N); s.steps=np.array([q for q in range(ch,nt+1,ch) if q>=ts]) if snap else np.zeros(0,int)
     def run(s):
         g=s.g
         if s.want:
             b,c=g.weights(); ib=torch.where(b>0,b.clamp(min=1e-38)**-.5,0.); ic=c**-.5; rb=b**.5*g.kap; rc=c**.5*g.kap; m=[((g.ce[a]!=0)|(g.chh[a]!=0)) for a in range(3)]
             m=[torch.as_tensor(np.broadcast_to(v.reshape([-1 if q==a else 1 for q in range(3)]),g.N).copy(),device="cuda").ravel().nonzero()[:,0] for a,v in enumerate(m)]
             # memory terms: (array, component, axis, weight)
-            H=[(0,0,2),(1,0,1),(2,1,2),(3,1,0),(4,2,1),(5,2,0)]; s.snap=torch.empty((len(s.steps),6*int(np.prod(g.N))+4*sum(len(v) for v in m)),device="cuda")
+            H=[(0,0,2),(1,0,1),(2,1,2),(3,1,0),(4,2,1),(5,2,0)]; s.shape=(len(s.steps),6*int(np.prod(g.N))+4*sum(len(v) for v in m)); X,s.ticket=pooled(s.shape,"plain")
         k=0; t=0
         for t1 in range(s.ch,s.nt+1,s.ch):
             if s.lib.plain_steps(ctypes.byref(s.p),t,t1): raise RuntimeError("the solver failed")
             t=t1
             if s.want and t1>=s.ts:
-                o=s.snap[k]; k+=1; n=ib[0].numel(); torch.stack([s.F[a]*ib[a] for a in range(3)]+[s.F[3+a]*ic[a] for a in range(3)],out=o[:6*n].view([6]+g.N)); q=6*n
+                o=X[k]; k+=1; n=ib[0].numel(); torch.stack([s.F[a]*ib[a] for a in range(3)]+[s.F[3+a]*ic[a] for a in range(3)],out=o[:6*n].view([6]+g.N)); q=6*n
                 for c_,a,w in H:
                     for A,r in ((s.PH,rc),(s.PE,rb)): l=len(m[a]); o[q:q+l]=A[c_].ravel()[m[a]]*r[w].ravel()[m[a]]; q+=l
-        return s.out.cpu().numpy().astype(float)
-    def gram(s): return gram(s.snap)
+        u=s.out.cpu().numpy().astype(float); s.g=s.F=s.PE=s.PH=None; s.keep=[]; return u
+    def gram(s): return gram(snapshots(s))
     def field_index(s):
-        N=s.g.N; n=int(np.prod(N)); return np.arange(n).reshape(N)[:-1,:-1,:-1],n
+        N=s.N; n=int(np.prod(N)); return np.arange(n).reshape(N)[:-1,:-1,:-1],n

@@ -40,6 +40,8 @@ E, H, Z = s.spectrum([2.8e9])             # for 1 W accepted; shape (frequency, 
 heat = s.lost_power(E)                    # W; efficiency is 1 - heat when all losses are in the model
 ```
 
+Fields come from snapshots that the next run of any model overwrites, so call `spectrum()` before starting another run. `Z()` works at any time. `gf.release()` gives the GPU memory back to other programs.
+
 ### Shapes
 
 | Call | Draws |

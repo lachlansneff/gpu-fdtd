@@ -37,7 +37,7 @@ DI int opq(int x){ int y; asm volatile("mov.b32 %0, %1;":"=r"(y):"r"(x)); return
 DI float* opp(float* x){ float* y; asm volatile("mov.b64 %0, %1;":"=l"(y):"l"(x)); return y; }
 DI float SQ(float x){ return x>0.f?__fsqrt_rn(x):0.f; }
 DI float IS(float x){ return x>0.f?1.f/__fsqrt_rn(x):0.f; }
-#define SPIN(ptr,tag,u,v) { int n=0; const float* pp_=(ptr); while(ld4(pp_,u,v)!=(tag)){ if(++n>3000000){ *(volatile int*)p.err=1; break; } } }
+#define SPIN(ptr,tag,u,v) { int n=0; const float* pp_=(ptr); while(ld4(pp_,u,v)!=(tag)){ if((++n&0xffff)==0&&(*(volatile int*)p.err||n>20000000)){ *(volatile int*)p.err=1; break; } } }
 #define EACH _Pragma("unroll") for(int l=0;l<LZ;l++)
 __global__ void __launch_bounds__(NTH) run(const P p){
   extern __shared__ float S[];
