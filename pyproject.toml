@@ -5,6 +5,7 @@ build-backend = "setuptools.build_meta"
 name = "gpufdtd"
 version = "0.1.1"
 description = "Fast FDTD field solver for small antennas on one NVIDIA GPU"
+license = {text = "MIT"}
 requires-python = ">=3.10"
 dependencies = ["numpy", "torch"]
 [tool.setuptools]

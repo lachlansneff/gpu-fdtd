@@ -76,3 +76,7 @@ Loss tangent `t` at frequency `f` is `sig = 2*pi*f*gf.E0*eps*t`. The conductivit
 - One lumped port, along y.
 - Cells are at most `hmax` (4 mm by default), which is too coarse for short wavelengths inside water-like material. Lower `hmax` when harmonics matter there.
 - The correction was fitted to a few small-antenna cases. Check a new kind of problem with a finer grid (`g=.3`, then `g=.2`) before you rely on small differences.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).
