@@ -2,7 +2,7 @@
 
 A fast finite-difference time-domain (FDTD) field solver for small antennas and circuits, on one NVIDIA GPU. It was written for electrically small antennas: millimetre detail, a board a few centimetres across, and whatever the board is stuck to.
 
-On an RTX 3090 a whole simulation of a small tag antenna (167,000 cells), from geometry to impedance, takes about 50 ms.
+On an RTX 3090 a whole simulation of a small tag antenna (167,000 cells), from geometry to impedance, takes about 47 ms, or 34 ms per simulation in a batch.
 
 ## What makes it fast
 
@@ -10,7 +10,7 @@ On an RTX 3090 a whole simulation of a small tag antenna (167,000 cells), from g
 2. **Runs stop early.** Once the source has died, every later state follows from the one before it. That step is fitted on full-state snapshots and the rest of the ring-down is summed in closed form (`ringdown.py`).
 3. **Small grids, corrected.** Cells may grow quickly away from the detail, because the main error this causes is corrected for ([docs/accuracy.md](docs/accuracy.md)).
 
-Grids too large for the cores (above roughly 250,000 cells) run on a plain stepper with the same equations, at about a quarter of the speed.
+Grids too large for the cores (above roughly 250,000 cells) run on a plain stepper with the same equations, and several times slower.
 
 ## Install
 
@@ -59,11 +59,23 @@ Loss tangent `t` at frequency `f` is `sig = 2*pi*f*gf.E0*eps*t`. The conductivit
 
 `run()` lengthens the run until the impedance at `check` (Hz) changes by less than `tol` when the end of the fitted stretch is left out. `s.change` holds that number and `s.T` the time used. Every retry starts again from zero, so for many similar cases pass a fixed `T` that one automatic run found, and still look at `s.change`.
 
+### Many runs
+
+```python
+def make(w):                                          # draw one case, don't run it
+    s = gf.Sim(x, y, z); ...; return s
+Z = gf.sweep(make, widths, lambda s, w: s.Z([2.45e9]), T=1.5e-9)
+```
+
+`sweep` prepares the next cases while the current one steps. Every case is a full run of its own, with the same answer as outside a sweep. The second function is called straight after each run, so it can also use `spectrum()`.
+
 ## Checks
 
 `python tests/test_solver.py` runs all of them, `python tests/speed.py` times whole runs.
 
 - The two steppers agree on the port signal to better than 2 parts in a million.
+- The answer does not depend on where the run is cut off: for run lengths from 1.4 to 4 ns it moves by less than 0.002 in reflection in air, 0.03 on skin-like material.
+- Batch runs give the same answers as single ones.
 - Power through a closed box plus heat equals the accepted power to within 0.5%.
 - Impedance near 2.4 GHz against fine grids, in air and on glass, skin-like and water-like material and metal.
 - A dipole against Hallen's integral equation, which uses no field grid.

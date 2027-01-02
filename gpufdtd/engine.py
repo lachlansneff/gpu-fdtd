@@ -1,5 +1,5 @@
 """Steppers. Resident keeps every block of the grid in one GPU core's on-chip memory for the whole run; Plain handles any size."""
-import ctypes, numpy as np, torch
+import ctypes, threading, weakref, numpy as np, torch
 from .build import library
 I3=ctypes.c_int*3; VP=ctypes.c_void_p; V3=VP*3; CI=ctypes.c_int; CF=ctypes.c_float
 def dev(a,t=torch.float32): return torch.as_tensor(np.ascontiguousarray(a),dtype=t,device="cuda")
@@ -10,7 +10,10 @@ class Q(ctypes.Structure):
 
 # ---- cutting the grid into blocks ----
 SHMAX=25344      # 32-bit words of shared memory one block may use (99 kB)
-RB=70            # registers a thread needs besides 7 per layer
+RB=90            # registers a thread needs besides 7 per layer
+def regs(nth):
+    """registers a thread can have: each quarter of a core holds 16384 and a quarter of the warps, rounded up"""
+    return np.minimum(255,16384//(-(-nth//128)*32)//8*8)
 def splits(n,p):
     """block sizes along one axis: equal, or with the two outer (absorbing) blocks up to 5 cells thinner"""
     o=[]
@@ -23,7 +26,9 @@ def splits(n,p):
     return o
 def zsplit(n,p):
     h=-(-n//p); v=[h]*(p-1)+[n-h*(p-1)]; return [v] if v[-1]>0 else []
-def shape_words(mx,my,lz,c0,c1,c2,na,nth): return 3*(mx+1)*(my+1)*lz+6*na+8*lz+4*mx+4*my+4*c0*my*lz+4*c1*mx*lz+4*c2*nth
+def ghost_places(mx,my): return 16*int(np.bincount([(i+1)*my%16 for i in range(mx)]).max())
+def shape_words(mx,my,lz,c0,c1,c2,na,nth,dup=1):
+    yg=np.vectorize(ghost_places)(mx,my); w=(((mx+1)*my+15)//16*16+yg)*lz; return (4 if dup else 3)*w+6*na+8*lz+4*mx+4*my+4*c0*my*lz+4*c1*mx*lz+4*c2*nth
 def axis_options(n,pml,pmax,eq=False):
     o={}; cs=np.r_[0,np.cumsum(pml)]
     for p in range(1,pmax+1):
@@ -37,24 +42,32 @@ def layouts(n,pml,na,cores):
     if min(map(len,O))==0: return []
     I=np.stack(np.meshgrid(*[np.arange(len(o)) for o in O],indexing="ij"),-1).reshape(-1,3); p,m,q=[np.stack([K[a][I[:,a],c] for a in range(3)],1) for c in range(3)]
     nth=(m[:,0]*m[:,1]+31)//32*32; ok=(p.prod(1)<=cores)&(m[:,2]<=16)&(m[:,2]>=2)&(nth<=512); I,p,m,q,nth=I[ok],p[ok],m[ok],q[ok],nth[ok]
-    w=shape_words(m[:,0],m[:,1],m[:,2],q[:,0],q[:,1],q[:,2],na,nth); ok=(7*m[:,2]+RB<=np.minimum(255,65536//nth//8*8))&(w<=SHMAX); I,p,m,q,nth,w=I[ok],p[ok],m[ok],q[ok],nth[ok],w[ok]
-    mx,my,mz=m.T; cost=mx*my*mz+.25*(q[:,0]*my*mz+q[:,1]*mx*mz+q[:,2]*mx*my)+1.*(mx*my+my*mz+mx*mz); out=[]
+    a=(m[:,0],m[:,1],m[:,2],q[:,0],q[:,1],q[:,2],na,nth); w=shape_words(*a); dup=w<=SHMAX; w=np.where(dup,w,shape_words(*a,0)); ok=(7*m[:,2]+RB<=regs(nth))&(w<=SHMAX); I,p,m,q,nth,w,dup=I[ok],p[ok],m[ok],q[ok],nth[ok],w[ok],dup[ok]
+    mx,my,mz=m.T; wq=-(-nth//128)*128; cost=wq*mz+.25*(q[:,0]*my*mz+q[:,1]*mx*mz+q[:,2]*wq)+1.*(wq+my*mz+mx*mz); out=[]
     for i in np.argsort(cost,kind="stable")[:24]:
-        L=Layout(); L.p=tuple(map(int,p[i])); L.cuts=[O[a][I[i,a]][1] for a in range(3)]; L.q=[int(v) for v in q[i]]; L.nth=int(nth[i]); L.m=tuple(map(int,m[i])); L.words=int(w[i]); L.cost=float(cost[i]); L.na=na; out.append(L)
+        L=Layout(); L.p=tuple(map(int,p[i])); L.cuts=[O[a][I[i,a]][1] for a in range(3)]; L.q=[int(v) for v in q[i]]; L.nth=int(nth[i]); L.dup=int(dup[i]); L.m=tuple(map(int,m[i])); L.words=int(w[i]); L.cost=float(cost[i]); L.na=na; out.append(L)
     return out
 
-_pool=dict(buf=None,key=None,use=0)
+class Pool:
+    """the snapshot buffer of one thread"""
+    def __init__(s): s.buf=None; s.key=None; s.use=0; POOLS.add(s)
+POOLS=weakref.WeakSet(); _own=threading.local(); BUSY=threading.Lock()      # BUSY: one simulation at a time may hold the cores. Two started together could each get only some of them and wait for ever
+def pool():
+    if not hasattr(_own,"p"): _own.p=Pool()
+    return _own.p
+def stream(): return VP(torch.cuda.current_stream().cuda_stream)
 def pooled(shape,key):
-    """One snapshot buffer, held only here, reused by every run and grown when needed, so that changing grid sizes don't pile up memory. Cleared only when the layout changes, since unused words in it stay zero.
-    Returns the buffer and a ticket: the contents are valid while the ticket equals _pool["use"]"""
-    n=int(np.prod(shape)); P_=_pool; P_["use"]+=1
-    if P_["buf"] is None or P_["buf"].numel()<n: P_["buf"]=None; torch.cuda.empty_cache(); P_["buf"]=torch.empty(int(n*1.1),device="cuda"); P_["key"]=None
-    b=P_["buf"][:n].view(shape)
-    if P_["key"]!=(shape,key): b.zero_(); P_["key"]=(shape,key)
-    return b,P_["use"]
+    """One snapshot buffer per thread, held only here, reused by every run and grown when needed, so that changing grid sizes don't pile up memory. Cleared only when the layout changes, since unused words in it stay zero.
+    Returns the buffer and a ticket (pool, number): the contents are valid while the number equals pool.use"""
+    n=int(np.prod(shape)); P_=pool(); P_.use+=1
+    if P_.buf is None or P_.buf.numel()<n: P_.buf=None; torch.cuda.empty_cache(); P_.buf=torch.empty(int(n*1.1),device="cuda"); P_.key=None
+    b=P_.buf[:n].view(shape)
+    if P_.key!=(shape,key): b.zero_(); P_.key=(shape,key)
+    return b,(P_,P_.use)
 def release():
     """give the GPU memory back"""
-    _pool.update(buf=None,key=None,use=_pool["use"]+1); torch.cuda.empty_cache()
+    for q in list(POOLS): q.buf=q.key=None; q.use+=1
+    torch.cuda.empty_cache()
 
 class DoesNotFit(Exception): pass
 def common(p,g,keep):
@@ -76,7 +89,7 @@ class Resident:
             if need<=na: break
             na=(need+15)//16*16
         L=s.layout=layout; s.nbk=int(np.prod(L.p)); mx,my,mz=L.m
-        s.lib=library("resident.cu",dict(MX=mx,MY=my,LZ=mz,C0=L.q[0],C1=L.q[1],C2=L.q[2],NA=L.na,NTH=L.nth),max(64,min(255,65536//L.nth//8*8)))
+        s.lib=library("resident.cu",dict(MX=mx,MY=my,LZ=mz,C0=L.q[0],C1=L.q[1],C2=L.q[2],NA=L.na,NTH=L.nth,DUP=L.dup,YGN=ghost_places(mx,my)),int(regs(L.nth)))
         if s.lib.max_threads()<L.nth: raise DoesNotFit("threads")
         s.keep=[]; p=s.p=P(); ptr=common(p,g,s.keep); p.nb=I3(*L.p); p.m=I3(*L.m); p.nthr=L.nth; p.na=L.na; p.shw=L.words; p.snapw=s.lib.snap_words(); p.st=V3(*[ptr(dev(x,torch.int32)) for x in L.cuts])
         p.ida=ptr(ids); p.atab=ptr(tab); p.nt=nt; p.ch=ch; p.ts=ts; p.src=ptr(dev(src)); s.out=torch.zeros(nt,device="cuda"); p.out=s.out.data_ptr(); p.kap=g.kap
@@ -93,7 +106,7 @@ class Resident:
         if need>L.na: return None,None,need
         T=torch.zeros((nbk,L.na+1,6),device="cuda"); b,k=seen.nonzero(as_tuple=True); T[b,loc[b,k]]=g.tab[k]; return ids,T[:,1:].contiguous(),need
     def run(s):
-        torch.cuda.synchronize(); e=s.lib.fdtd_run(ctypes.byref(s.p))
+        torch.cuda.current_stream().synchronize(); e=s.lib.fdtd_run(ctypes.byref(s.p),stream())
         if e or s.err.item(): raise RuntimeError("the solver stalled or failed")
         u=s.out.cpu().numpy().astype(float); s.keep=[]; s.mail=None; return u
     def gram(s): return gram(snapshots(s))
@@ -103,8 +116,8 @@ class Resident:
         b=(o[0][:,None,None]*L.p[1]+o[1][None,:,None])*L.p[2]+o[2][None,None,:]; return b*s.p.snapw+6*mx*my*r[2][None,None,:]+(r[0][:,None]*my+r[1][None,:])[:,:,None], mx*my
 
 def snapshots(e):
-    if e.shape is None or e.ticket!=_pool["use"]: raise RuntimeError("these snapshots were overwritten by a later run: call spectrum() before starting another run")
-    return _pool["buf"][:int(np.prod(e.shape))].view(e.shape)
+    if e.shape is None or not e.ticket or e.ticket[0].use!=e.ticket[1]: raise RuntimeError("these snapshots were overwritten by a later run: call spectrum() before starting another run")
+    return e.ticket[0].buf[:int(np.prod(e.shape))].view(e.shape)
 def gram(X,c=1<<19):
     G=torch.zeros((X.shape[0],)*2,dtype=torch.float64,device="cuda")
     for i in range(0,X.shape[1],c): Y=X[:,i:i+c]; G+=(Y@Y.T).double()

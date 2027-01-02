@@ -1,7 +1,7 @@
 """Geometry, material averaging, sources and results"""
 import numpy as np, torch
-from .engine import Resident, Plain, DoesNotFit, dev, snapshots
-from .ringdown import port_spectrum, field_weights
+from .engine import Resident, Plain, DoesNotFit, dev, snapshots, BUSY
+from .ringdown import port_spectrum, field_weights, TOL
 C0=299792458.; M0=4e-7*np.pi; E0=1/(M0*C0*C0); ETA=M0*C0
 KAPPA=(.05,.25)     # length correction for graded cells, inside and outside the span of the features: a cell in a region where sizes grow with slope s counts as (1+kappa*s^2) long. See docs/accuracy.md
 def pulse(t,f0):
@@ -108,11 +108,13 @@ class Sim:
                 try: E=Resident(s,nt,ch,ts,s.v)
                 except DoesNotFit:
                     if engine=="resident": raise
-            s.e=E or Plain(s,nt,ch,ts,s.v); s.u=s.e.run(); s.G=s.e.gram(); s.ks=s.e.steps-1; s.T=nt*s.dt
+            s.e=E or Plain(s,nt,ch,ts,s.v)
+            with BUSY: s.u=s.e.run(); s.G=s.e.gram()
+            s.ks=s.e.steps-1; s.T=nt*s.dt
             s.change=s.settled(np.atleast_1d(.7*f0 if check is None else check)); 
             if T or s.change<tol or t>=Tm: return s
             t=min(1.45*t,Tm)
-    def _vi(s,f,t2=None,tol=1e-6): return port_spectrum(f,s.u,s.v,s.dt,s.ks,s.ch,s.G,s.pt[5],s.t1,t2,tol)
+    def _vi(s,f,t2=None,tol=TOL): return port_spectrum(f,s.u,s.v,s.dt,s.ks,s.ch,s.G,s.pt[5],s.t1,t2,tol)
     def Z(s,f): V,I=s._vi(f); return V/I
     def settled(s,f):
         """how much the answer moves when the last 15% of the fitted stretch is left out, as a reflection coefficient between the two"""

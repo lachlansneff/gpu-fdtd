@@ -15,6 +15,14 @@ LIMITS=[("tag",.03),("evb",.035),("glass",.065),("skin",.02),("water",.09),("evb
 def test_accuracy_2p4_band():
     for name,limit in LIMITS:
         r=np.array([complex(*v) for v in REF["cases"][name]["Z"]]); s=model(name).run(); e=mismatch(s.Z(F),r); print("  %-10s %3.1f ns, error 2.4/2.45/2.5 GHz %s (limit %s)"%(name,s.T*1e9,e[2:5].round(3),limit)); assert e[2:5].max()<limit
+def test_run_length_does_not_matter():
+    """the closed-form ring-down must give the same answer whichever length the run has"""
+    for name,limit in (("tag",.002),("evb",.002),("skin",.03),("metal on",.015)):
+        r=model(name).run(T=4e-9).Z(F[1:5]); e=max(mismatch(model(name).run(T=t*1e-9).Z(F[1:5]),r).max() for t in (1.42,1.49,1.5,1.56,1.63)); print("  %-10s largest change %.4f (limit %s)"%(name,e,limit)); assert e<limit
+def test_sweep_equals_one_by_one():
+    """batch runs overlap their preparation; the answers must not notice, also when grid sizes change and one run needs the plain stepper"""
+    cases=[("tag",.7),("evb",.7),("tag",.6),("tag",.7),("evb",.45),("skin",.7),("tag",.7)]; make=lambda c:model(c[0],grid=dict(g=c[1]))
+    a=np.array(gf.sweep(make,cases,lambda s,c:s.Z(F[1:5]),T=1.5e-9)); b=np.array([make(c).run(T=1.5e-9).Z(F[1:5]) for c in cases]); e=mismatch(a,b).max(1); print("  largest differences",e); assert e.max()<1e-3
 def test_dipole_against_wire_method():
     """flat strip 1 mm wide, 50 mm long = round wire of radius 0.25 mm; the wire method has no field grid"""
     x=gf.mesh(-35,35,[(-.5,.5,.125)]); z=gf.mesh(-35,35,[(-.25,.25,.125)]); y=gf.mesh(-60,60,[(-.5,.5,.25)],[-25,25],he=.25); s=gf.Sim(x,y,z); s.rect(-.5,.5,-25,-.5,0); s.rect(-.5,.5,.5,25,0); s.port(-.5,.5,-.5,.5,0,R=75.); s.run(f0=3e9)
