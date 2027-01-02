@@ -3,11 +3,14 @@ requires = ["setuptools>=64"]
 build-backend = "setuptools.build_meta"
 [project]
 name = "gpufdtd"
-version = "0.2.0"
+version = "0.3.0"
 description = "Fast FDTD field solver for small antennas on one NVIDIA GPU"
 license = {text = "MIT"}
 requires-python = ">=3.10"
-dependencies = ["numpy", "torch"]
+dependencies = ["numpy"]
+[project.optional-dependencies]
+cuda12 = ["cupy-cuda12x"]
+cuda13 = ["cupy-cuda13x"]
 [tool.setuptools]
 packages = ["gpufdtd"]
 [tool.setuptools.package-data]

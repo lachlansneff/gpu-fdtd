@@ -2,7 +2,7 @@
 
 A fast finite-difference time-domain (FDTD) field solver for small antennas and circuits, on one NVIDIA GPU. It was written for electrically small antennas: millimetre detail, a board a few centimetres across, and whatever the board is stuck to.
 
-On an RTX 3090 a whole simulation of a small tag antenna (167,000 cells), from geometry to impedance, takes about 47 ms, or 34 ms per simulation in a batch.
+On an RTX 3090 a whole simulation of a small tag antenna (167,000 cells), from geometry to impedance, takes 40 to 50 ms, or 34 ms per simulation in a batch.
 
 ## What makes it fast
 
@@ -14,7 +14,7 @@ Grids too large for the cores (above roughly 250,000 cells) run on a plain stepp
 
 ## Install
 
-Python 3.10+, `numpy`, a CUDA build of `torch`, and `nvcc` from the CUDA toolkit (found on the path, at `/usr/local/cuda/bin`, or through the `NVCC` variable). Then `pip install -e .`
+Python 3.10+ and the CUDA toolkit, whose `nvcc` is found on the path, at `/usr/local/cuda/bin`, or through the `NVCC` variable. Then `pip install -e .[cuda13]`, or `.[cuda12]` for a CUDA 12 toolkit. That adds `numpy` and the matching [CuPy](https://cupy.dev); PyTorch is not needed.
 
 ## Use
 
@@ -39,6 +39,8 @@ s.run(f0=3e9, fields=True)                # also keep what is needed for fields
 E, H, Z = s.spectrum([2.8e9])             # for 1 W accepted; shape (frequency, xyz, nx, ny, nz)
 heat = s.lost_power(E)                    # W; efficiency is 1 - heat when all losses are in the model
 ```
+
+`E`, `H` and the arrays `s.id`, `s.tab` and `s.sig_edge` are CuPy arrays on the GPU. `cupy.asnumpy(E)` copies one to NumPy, `torch.from_dlpack(E)` hands it to PyTorch without a copy.
 
 Fields come from snapshots that the next run of any model overwrites, so call `spectrum()` before starting another run. `Z()` works at any time. `gf.release()` gives the GPU memory back to other programs.
 

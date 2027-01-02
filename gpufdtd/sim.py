@@ -1,5 +1,5 @@
 """Geometry, material averaging, sources and results"""
-import numpy as np, torch
+import numpy as np, cupy as cp
 from .engine import Resident, Plain, DoesNotFit, dev, snapshots, BUSY
 from .ringdown import port_spectrum, field_weights, TOL
 C0=299792458.; M0=4e-7*np.pi; E0=1/(M0*C0*C0); ETA=M0*C0
@@ -64,23 +64,24 @@ class Sim:
         i0,i1,j0,j1,k,R=s.pt; npar=i1-i0+1; nser=j1-j0; idx=np.array([(i,j,k) for i in range(i0,i1+1) for j in range(j0,j1)])
         for i in range(i0,i1+1): s.pec[0,max(i-1,i0-1):i+1,j0+1:j1,k]=0
         s.pec[1,i0:i1+1,j0:j1,k]=0
-        M=torch.as_tensor(np.stack([s.eps*E0,s.sig]),dtype=torch.float64,device="cuda"); w=[torch.as_tensor(a,device="cuda") for a in d]; W=[torch.as_tensor(a,device="cuda") for a in dd]; sh=lambda v,a:v.view([1]+[-1 if q==a else 1 for q in range(3)]); pad=torch.nn.functional.pad; es=[]
+        M=cp.asarray(np.stack([s.eps*E0,s.sig])); w=[cp.asarray(a) for a in d]; W=[cp.asarray(a) for a in dd]; sh=lambda v,a:v.reshape([1]+[-1 if q==a else 1 for q in range(3)]); es=[]
         for ax in range(3):      # an edge takes the area-weighted mean of the four cells round it
             v=M
             for a in range(3):
-                if a==ax: v=torch.cat([v,v.narrow(a+1,v.shape[a+1]-1,1)],a+1); continue
-                pd=[0]*6; pd[2*(2-a)]=pd[2*(2-a)+1]=1; u=pad(v*sh(w[a],a),pd); L=u.shape[a+1]; v=(u.narrow(a+1,0,L-1)+u.narrow(a+1,1,L-1))/(2*sh(W[a],a))
+                lo,hi=[(slice(None),)*(a+1)+(c,) for c in (slice(0,-1),slice(1,None))]; u=cp.zeros([n+(q==a+1) for q,n in enumerate(v.shape)])
+                if a==ax: u[lo]=v; u[hi][(slice(None),)*(a+1)+(slice(-1,None),)]=v[(slice(None),)*(a+1)+(slice(-1,None),)]; v=u; continue
+                v=v*sh(w[a],a)/2; u[lo]=v; u[hi]+=v; v=u/sh(W[a],a)
             es.append(v)
-        es=torch.stack(es); e=es[:,0].clamp(min=.25*E0); sg=es[:,1]; s.sig_edge=sg.float(); I=torch.as_tensor(idx,device="cuda"); sg=sg.clone()
-        Aa=dd[0][idx[:,0]]*dd[2][k]; Re=R*npar/nser; sg[1,I[:,0],I[:,1],I[:,2]]+=torch.as_tensor(d[1][idx[:,1]]/(Re*Aa),device="cuda"); q=sg*dt/(2*e); A=(1-q)/(1+q); B=E0/e/(1+q)
-        b=B[1,I[:,0],I[:,1],I[:,2]].cpu().numpy()*dt/E0
-        pec=torch.as_tensor(s.pec,device="cuda"); fac=torch.cat([B,A]).masked_fill_(torch.cat([pec,pec]),0.)
-        for a in range(3): fac.narrow(a+1,0,1).zero_(); fac.narrow(a+1,s.N[a]-1,1).zero_()
+        es=cp.stack(es); e=cp.maximum(es[:,0],.25*E0); sg=es[:,1]; s.sig_edge=sg.astype(np.float32); I=cp.asarray(idx)
+        Aa=dd[0][idx[:,0]]*dd[2][k]; Re=R*npar/nser; sg[1,I[:,0],I[:,1],I[:,2]]+=cp.asarray(d[1][idx[:,1]]/(Re*Aa)); q=sg*dt/(2*e); A=(1-q)/(1+q); B=E0/e/(1+q)
+        b=B[1,I[:,0],I[:,1],I[:,2]].get()*dt/E0
+        pec=cp.asarray(s.pec); fac=cp.concatenate([cp.where(pec,0.,B),cp.where(pec,0.,A)])
+        for a in range(3): fac[(slice(None),)*(a+1)+(0,)]=0; fac[(slice(None),)*(a+1)+(-1,)]=0
         # number the distinct materials: 0 is air, 1 is "never updated"
-        key=torch.zeros_like(fac[0]); 
-        for a,r in enumerate((.7548776662,.5698402910,.8191725134,.6710436067,.5497004779,.8566748839)): key+=torch.round(fac[a]*2**22)*r
-        dull=(fac==1).all(0); dead=(fac==0).all(0); rest=(~(dull|dead)).ravel().nonzero()[:,0]; u,inv=torch.unique(key.ravel()[rest],return_inverse=True); K=u.numel(); ids=torch.zeros(key.numel(),dtype=torch.long,device="cuda"); ids[dead.ravel()]=1; ids[rest]=inv+2
-        first=torch.zeros(K,dtype=torch.long,device="cuda"); first[inv]=rest; s.tab=torch.zeros((K+2,6),device="cuda"); s.tab[0]=1; s.tab[2:]=fac.view(6,-1)[:,first].T.float(); s.id=ids.view(s.N)
+        key=cp.zeros_like(fac[0])
+        for a,r in enumerate((.7548776662,.5698402910,.8191725134,.6710436067,.5497004779,.8566748839)): key+=cp.rint(fac[a]*2**22)*r
+        dull=(fac==1).all(0); dead=(fac==0).all(0); rest=cp.flatnonzero(~(dull|dead)); u,inv=cp.unique(key.ravel()[rest],return_inverse=True); K=u.size; ids=cp.zeros(key.size,np.int64); ids[dead.ravel()]=1; ids[rest]=inv+2
+        first=cp.zeros(K,np.int64); first[inv]=rest; s.tab=cp.zeros((K+2,6),np.float32); s.tab[0]=1; s.tab[2:]=fac.reshape(6,-1)[:,first].T; s.id=ids.reshape(s.N)
         if K+2>65535: raise ValueError("more than 65,000 distinct edge materials")
         # cells that grow with slope sl misjudge the decay of a near field by about kappa*sl^2
         o=[]; K=np.broadcast_to(np.asarray(s.kappa,float),(3,2))      # per axis: (inside span, outside)
@@ -94,7 +95,7 @@ class Sim:
     def weights(s):
         """update coefficients of every E and H edge, which are also the energy weights of the state"""
         d=[dev(np.r_[a,1.]) for a in s.d]; D=[dev(a) for a in s.dd]; o=lambda x,y,z:x[:,None,None]*y[None,:,None]*z[None,None,:]; T=s.tab[s.id]
-        b=torch.stack([o(d[0],1/D[1],1/D[2]),o(1/D[0],d[1],1/D[2]),o(1/D[0],1/D[1],d[2])])*s.dte*T[...,:3].movedim(-1,0); c=torch.stack([o(D[0],1/d[1],1/d[2]),o(1/d[0],D[1],1/d[2]),o(1/d[0],1/d[1],D[2])])*s.dm; return b,c
+        b=cp.stack([o(d[0],1/D[1],1/D[2]),o(1/D[0],d[1],1/D[2]),o(1/D[0],1/D[1],d[2])])*s.dte*cp.moveaxis(T[...,:3],-1,0); c=cp.stack([o(D[0],1/d[1],1/d[2]),o(1/d[0],D[1],1/d[2]),o(1/d[0],1/d[1],D[2])])*s.dm; return b,c
     # ---- running ----
     def run(s,T=None,f0=3.5e9,fields=False,check=None,tol=.01,Tmax=None,engine=None,dsnap=None):
         """Run until the ring-down fit has settled. f0 sets the pulse: it covers roughly 0.3 to 2.2 times f0.
@@ -122,11 +123,11 @@ class Sim:
     def spectrum(s,f):
         """E [V/m] and H [A/m] on their own edges, for 1 W accepted at the port at each frequency. Shape (frequencies, 3, x, y, z). Also returns Z"""
         if s.ks[0]>=s.ch: raise ValueError("run(fields=True) first")
-        f=np.atleast_1d(f); c=field_weights(f,s.dt,s.ks,s.ch,s.G,s.t1); i,step=s.e.field_index(); i=torch.as_tensor(i,device="cuda"); X=snapshots(s.e); cr=dev(c.real),dev(c.imag); Y=torch.complex(cr[0]@X,cr[1]@X); b,cH=s.weights(); q=tuple(slice(0,n-1) for n in s.N)
-        V,I=s._vi(f); P=.5*(V*I.conj()).real; ph=(1+np.exp(-2j*np.pi*f*s.dt))/2; hp=np.exp(1j*np.pi*f*s.dt); d=[dev(a) for a in s.d]; D=[dev(a[:-1]) for a in s.dd]; E=[];H=[]; sh=lambda v,a:v.view([-1 if r==a else 1 for r in range(3)])
+        f=np.atleast_1d(f); c=field_weights(f,s.dt,s.ks,s.ch,s.G,s.t1); i,step=s.e.field_index(); i=cp.asarray(i); X=snapshots(s.e); cr=dev(c.real),dev(c.imag); Y=cr[0]@X+1j*(cr[1]@X); b,cH=s.weights(); q=tuple(slice(0,n-1) for n in s.N)
+        V,I=s._vi(f); P=.5*(V*I.conj()).real; ph=(1+np.exp(-2j*np.pi*f*s.dt))/2; hp=np.exp(1j*np.pi*f*s.dt); d=[dev(a) for a in s.d]; D=[dev(a[:-1]) for a in s.dd]; E=[];H=[]; sh=lambda v,a:v.reshape([-1 if r==a else 1 for r in range(3)])
         for m in range(len(f)):
-            k=1/np.sqrt(P[m]); E.append(torch.stack([Y[m][i+a*step]*b[a][q]**.5/sh(d[a],a) for a in range(3)])*complex(ph[m]*k)); H.append(torch.stack([Y[m][i+(3+a)*step]*cH[a][q]**.5/sh(D[a],a) for a in range(3)])*complex(hp[m]*ph[m]*k))
-        return torch.stack(E),torch.stack(H),V/I
+            k=1/np.sqrt(P[m]); E.append(cp.stack([Y[m][i+a*step]*b[a][q]**.5/sh(d[a],a) for a in range(3)])*complex(ph[m]*k)); H.append(cp.stack([Y[m][i+(3+a)*step]*cH[a][q]**.5/sh(D[a],a) for a in range(3)])*complex(hp[m]*ph[m]*k))
+        return cp.stack(E),cp.stack(H),V/I
     def flux(s,E,H,m=None):
         """power flowing out through a closed box m cells inside the grid, W. With lost_power() it adds up to the 1 W accepted if all lossy parts are inside"""
         m=m or s.npml+1; d=[dev(np.r_[a,1.]) for a in s.d]; D=[dev(a[:-1]) for a in s.dd]; out=0      # E on the box, H half a cell inside it: this pairing keeps the discrete energy balance exact
@@ -134,11 +135,11 @@ class Sim:
             b,c=(a+1)%3,(a+2)%3; r=[q for q in range(3) if q!=a]; M=[n-1-m for n in s.N]
             def part(u,v,sg):
                 x={u:d[u][:-1],v:D[v]}; w=(slice(None),)+tuple(slice(m+(q==v),M[q]) for q in r); ar=x[r[0]][:,None]*x[r[1]][None,:]
-                return sg*.5*sum(side*((E[:,u].select(a+1,i)*H[:,v].select(a+1,k).conj()).real*ar)[w].sum((1,2)) for side,i,k in ((-1,m,m),(1,M[a],M[a]-1)))
+                return sg*.5*sum(side*((cp.take(E[:,u],i,a+1)*cp.take(H[:,v],k,a+1).conj()).real*ar)[w].sum((1,2)) for side,i,k in ((-1,m,m),(1,M[a],M[a]-1)))
             out=out+part(b,c,1)+part(c,b,-1)
-        return out.cpu().numpy()
+        return out.get()
     def lost_power(s,E):
         """power turned to heat in the materials, W, for fields from spectrum()"""
-        q=tuple(slice(0,n-1) for n in s.N); sh=lambda v,a:v.view([-1 if r==a else 1 for r in range(3)]); d=[dev(a) for a in s.d]; D=[dev(a[:-1]) for a in s.dd]; pec=torch.as_tensor(s.pec[(slice(None),)+q],device="cuda"); out=0
-        for a in range(3): o=[r for r in range(3) if r!=a]; out=out+.5*(E[:,a].abs()**2*s.sig_edge[a][q]*sh(d[a],a)*sh(D[o[0]],o[0])*sh(D[o[1]],o[1])*~pec[a]).sum((1,2,3))
-        return out.cpu().numpy()
+        q=tuple(slice(0,n-1) for n in s.N); sh=lambda v,a:v.reshape([-1 if r==a else 1 for r in range(3)]); d=[dev(a) for a in s.d]; D=[dev(a[:-1]) for a in s.dd]; pec=cp.asarray(s.pec[(slice(None),)+q]); out=0
+        for a in range(3): o=[r for r in range(3) if r!=a]; out=out+.5*((E[:,a].real**2+E[:,a].imag**2)*s.sig_edge[a][q]*sh(d[a],a)*sh(D[o[0]],o[0])*sh(D[o[1]],o[1])*~pec[a]).sum((1,2,3))
+        return out.get()

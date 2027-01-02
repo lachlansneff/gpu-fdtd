@@ -8,8 +8,8 @@ def nvcc():
         if p and os.path.exists(p): return p
     raise RuntimeError("nvcc not found: install the CUDA toolkit or set NVCC")
 def arch():
-    import torch
-    a,b=torch.cuda.get_device_capability(); return f"sm_{a}{b}"
+    import cupy
+    return "sm_"+cupy.cuda.Device().compute_capability
 def library(src,defs={},regs=None):
     path=os.path.join(HERE,src); code=open(path).read(); ar=arch()
     key=hashlib.sha1((code+repr(sorted(defs.items()))+str(regs)+ar).encode()).hexdigest()[:16]; so=os.path.join(cache_dir(),key+".so")
